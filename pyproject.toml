@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tech-doc-agent-rag"
+version = "0.1.0"
+description = "Complex Technical Document Multi-Hop RAG & Controllable Multi-Agent System (8GB VRAM Friendly)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "openai>=1.60.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "python-dotenv>=1.0.1",
+    "pymupdf>=1.25.0",
+    "qdrant-client>=1.12.0",
+    "rank-bm25>=0.2.2",
+    "jieba>=0.42.1",
+    "numpy>=1.26.0",
+    "tqdm>=4.66.0",
+    "rich>=13.9.0",
+]
+
+[project.optional-dependencies]
+local-models = [
+    "sentence-transformers>=3.3.0",
+    "transformers>=4.47.0",
+    "accelerate>=1.2.0",
+]
+agent = [
+    "langgraph>=0.2.60",
+    "langchain-core>=0.3.30",
+    "langchain-openai>=0.3.0",
+    "mcp>=1.2.0",
+]
+eval = [
+    "ragas>=0.2.10",
+    "datasets>=3.2.0",
+]
+ui = [
+    "streamlit>=1.40.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

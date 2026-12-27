@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+storage/
+data/parsed/*
+!data/parsed/.gitkeep
+data/raw_pdfs/*.pdf
+!data/raw_pdfs/.gitkeep
+outputs/
+.pytest_cache/
+.ruff_cache/
+# Local personal notes (kept locally, excluded from public repo)
+docs/resume_and_interview.md
+docs/roadmap_6weeks.md
+data/eval/arxiv_bench_100.jsonl

@@ -1,0 +1,4 @@
+{"id": "q001", "type": "single_hop", "question": "示例单跳题：文档中推荐的 PWM 控制载波频率范围是多少？", "ground_truth": "请替换为你自己 PDF 中的真实标准答案", "expected_source": "example_manual.pdf", "expected_keywords": ["PWM", "kHz"]}
+{"id": "q002", "type": "table_extract", "question": "示例表格题：在电气特性表中，额定供电电压的最小值、典型值和最大值分别是多少？", "ground_truth": "请替换为你自己 PDF 表格中的真实数值", "expected_source": "example_manual.pdf", "expected_keywords": ["V", "典型值"]}
+{"id": "q003", "type": "multi_hop_calc", "question": "示例多跳计算题：对比 A 模式与 B 模式的待机功耗，B 模式比 A 模式降低了百分之多少？", "ground_truth": "请替换为你自己 PDF 中需结合两处参数计算的答案", "expected_source": "example_manual.pdf", "expected_keywords": ["%"]}
+{"id": "q004", "type": "unanswerable", "question": "示例拒答题：该芯片是否支持量子加密通信协议？", "ground_truth": "文档中未提及相关信息，无法确认。", "expected_source": "", "expected_keywords": ["未提及", "没有", "无法"]}
