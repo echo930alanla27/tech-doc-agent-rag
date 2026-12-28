@@ -7,6 +7,11 @@ Run via:
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+
 import streamlit as st
 
 from doc_agent.agent.graph import V2AgentPipeline
@@ -47,7 +52,7 @@ with st.sidebar:
     st.header("运行模式")
     mode = st.radio(
         "选择模式",
-        ["V0 vs V2 同屏对比（推荐面试演示）", "V2 Adaptive Agent", "V1 Hybrid RAG", "V0 Baseline"],
+        ["V0 vs V2 同屏对比", "V2 Adaptive Agent", "V1 Hybrid RAG", "V0 Baseline"],
     )
     st.divider()
     st.markdown("**快捷示例问题**")

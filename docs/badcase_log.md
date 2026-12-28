@@ -60,3 +60,19 @@
 - **根因分析**：`generate_eval_set.py` 随机采样论文块时未过滤 `References / Bibliography` 章节，引入低价值噪音题。
 - **修复方案**：在解析器 `pdf_parser.py` 与出题脚本 `generate_eval_set.py` 中加入 `strip_references_section` 自动剥离参考文献段，清洗掉 12 道（13.3%）参考文献噪声题，并新增 12 道高迷惑性对抗拒答题构造 `arxiv_bench_clean_102.jsonl`。
 - **验证结果**（`eval_20261227_191736.json`，干净终版 102 题）：V0 `77.5%` → V1_no_rerank `91.2%` → V1 `92.2%`（MRR@5 `0.980`）→ V2 `96.1%`（跨论文多跳计算 `60.7% → 92.9%`，14 道对抗拒答 `100%`，Fast Path 命中率 `39.2%`，P50 降至 `1.98s`）。
+
+---
+
+## Case 07：参考文献“尾部一刀切”误删论文附录导致 V2 假阴性 Regression
+- **现象**（`eval_20261227_191736.json`：`auto_007`, `auto_008`, `auto_009`）：开启 `strip_references=True` 后，V2 仅剩的 4 道错题中有 **3 道（占 75%）** 集中在 `2005.11401_rag.pdf`（TriviaQA 前 1000 文档过滤、CuratedTrec 正则监督目标、NQ/WQ 多答案标注），且单跳题准确率从前一轮的 `100.0%` 轻微回落至 `97.4%`。
+- **根因分析**：
+  1. 初版 `strip_references_section` 使用 `text[:ref_start]` 直接截断到文件末尾，忽略了 AI 顶会论文普遍采用 **`正文 → References → Appendix` 三段式排版**，导致 RAG（P17–19 Appendix A–I）、LoRA（P16–26 共 11 页超参附录）、QLoRA（含 NF4 分位值附录）、DeepSeekMath（GRPO 梯度推导附录）等 7 篇论文附录被整段误切；
+  2. 硬编码 `min_pos = 0.45` 在附录占比超 50% 的论文（如 ReAct 20/33 页附录、Self-RAG 15/30 页附录）中又会导致 `References` 漏删。
+- **修复方案**：将 `strip_references_section` 从“尾部截断”升级为 **`[ref_start, appendix_start)` 区间精准挖除**：
+  1. 将起点下限放宽至 `15%` 并校验后续引文特征（`_looks_like_bibliography`），防止长附录论文漏删参考文献或误匹配附录 Prompt 内的 `References` 字样；
+  2. 向后同时支持显式附录标题（`Appendix / Appendices / Supplementary / Author Contributions`）、单行字母附录标题（`A <Title>`）以及 **PyMuPDF 提取 LaTeX `\section` 时的跨行拆分格式（`A\nADDITIONAL RESULTS`、`A.1\nGPT-3 EXPERIMENTS`）**，结合子节 `A.1`/`B` 或页首无引文噪声窗口校验，仅挖除中间参考文献区间并 100% 保留全部附录正文与页码标记。
+- **验证结果**（`eval_20261228_133936.json`，15 篇 PDF 100% 精准体检 + 102 题终版全量消融）：
+  - 全库 15 篇论文合计精准挖除约 **22.5 万字符**纯参考文献噪声，全部 10 篇三段式论文（RAG/LoRA/ReAct/Toolformer/GQA/QLoRA/DPO/Self-RAG/DeepSeekMath/Transformer）附录 100% 完整保留，5 篇文末参考文献论文干净剥离；
+  - `2005.11401_rag.pdf` Appendix D（`auto_007`~`auto_009`）与 `2210.03629_react.pdf` 附录 C/E（`auto_025`~`auto_030`）**全部 9/9 满分通过**；
+  - 完整消融曲线实现单调跃升：**V0 `78.4%` → V1_no_rerank `93.1%` → V1 `97.1%` → V2 `99.0%`（101/102）**，`MRR@5` 跃升至 **`0.995`**，`Source Hit@5 = 100.0%`，其中 `single_hop`（38/38）、`table_extract`（22/22）、`unanswerable`（14/14）全部达到 **`100.0%`**，`multi_hop_calc` 从 `60.7%` 提升至 **`96.4%`（27/28，+35.7%）**；
+  - 全库仅余 1 道保守拒答样本 `auto_018`（RoFormer 第 6 页正文仅写“linear attention”而未显式出现符号 `O(N)`，严格抗幻觉约束下拒绝外推，属可解释的 Precision-Recall 权衡）。
