@@ -7,7 +7,7 @@
 1. **评测驱动的渐进式演进（V0 → V1 → V2）**：
    - **V0 Baseline**：PyMuPDF 纯文本提取 + 定长分块 + 纯稠密向量检索（嵌入式 Qdrant，免 Docker）。
    - **V1 Hybrid RAG**：默认 PyMuPDF 提取 + **`[ref_start, appendix_start)` 参考文献区间精准挖除**（在剥离约 22.5 万字符参考文献噪声的同时 100% 保留后置附录，同时支持优先加载 `data/parsed/` 下的 MinerU Markdown 产物）+ Markdown 标题/表格感知的 **Parent-Child 父子分块** + **BM25（中英技术标识混合分词）& BGE-M3 稠密检索 + RRF 融合 + FP16 BGE-Reranker-v2-m3 重排**。
-   - **V2 Adaptive Agent**：基于 **LangGraph** 构建显式状态机，引入 **Query Decomposition（实体隔离多子查询拆解）+ Round-Robin 轮询合并** 消除跨论文实体霸榜，结合 **Evidence Grader + 定向补检（`missing_info`）+ AST 安全公式计算器** 与 **Adaptive Fast/Slow Path 自适应双通道路由** 平衡准确率与延迟。
+   - **V2 Adaptive Agent**：基于 **LangGraph** 拆解查询并轮询合并结果，按来源选择证据，结合证据评估、定向补检、AST 多算式计算和自适应快慢路由生成回答。
 2. **标准工具协议与安全沙箱**：基于官方 `FastMCP` 将混合检索与 AST 白名单算式求值器封装为标准 **MCP Server**（拒绝 `eval()` 注入风险）。
 3. **8GB 显存友好**：本地 `BAAI/bge-m3` + `BAAI/bge-reranker-v2-m3` 全程 FP16 推理，合计显存占用仅 ~2.5GB；LLM 生成端采用 OpenAI 兼容接口，支持在云端 API 与私有化 `vLLM` 部署之间一键切换。
 
@@ -25,16 +25,24 @@ flowchart LR
     Calc --> Ans["Answer Generation + Citations"]
 ```
 
+V2 在多查询或补检时优先保留各子查询的首条结果和评估器标记的有效证据，再优先覆盖不同来源。评估和回答共用最多 8 个去重父块。评估器围绕命中子块读取最多 700 个字符，生成器读取完整父块。
+
+评估器通过 `calc_expressions` 返回独立算式数组。执行结果逐条保存在 `trace.calculations`，每条包含 `expression` 和 `result` 或 `error`。只有成功结果进入回答提示。旧的单算式字段 `calc_expression` 仍可用。
+
 ## 消融实验结果（15 篇主流 LLM/RL/RAG/Agent 论文，人工审计 102 题基准）
 
-评测基准：[data/eval/arxiv_bench_clean_102.jsonl](data/eval/arxiv_bench_clean_102.jsonl)（经人工审计剔除 13.3% 参考文献噪声题，包含 38 道单跳事实、22 道表格参数提取、28 道跨论文多跳计算与 14 道高迷惑性对抗拒答题）。详细误差分析见 [docs/badcase_log.md](docs/badcase_log.md)。
+下表记录 V2 本次证据选择、评估预览及计算器改动前的历史结果。
+
+评测基准：[data/eval/arxiv_bench_clean_102.jsonl](data/eval/arxiv_bench_clean_102.jsonl)（经人工审计剔除 13.3% 参考文献噪声题，包含 38 道单跳事实、22 道表格参数提取、28 道综合推理与计算题、14 道高迷惑性对抗拒答题）。详细误差分析见 [docs/badcase_log.md](docs/badcase_log.md)。
 
 | 版本 | 核心改动 | Source Hit@5 | MRR@5 | Keyword Recall | Judge Acc | Fast Path % | P50 / P95 (s) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **V0 Baseline** | PyMuPDF + 定长分块 + 纯 Dense | 99.0% | 0.968 | 77.0% | **78.4%** | - | 0.90 / 1.46 |
-| **V1-a (No Rerank)** | + 参考文献精准挖除 + 父子分块 + BM25 + RRF | 99.0% | 0.962 | 86.1% | **93.1%** (+14.7%) | - | 0.91 / 1.80 |
-| **V1-b (+Reranker)** | + FP16 `bge-reranker-v2-m3` 重排 | 99.0% | 0.980 | 89.2% | **97.1%** (+4.0%) | - | 1.06 / 1.79 |
-| **V2 Adaptive Agent** | + LangGraph 拆解/轮询/补检 + 自适应快慢路 + AST 计算 | **100.0%** | **0.995** | **89.9%** | **99.0%** (+20.6%) | **38.2%** | **2.19 / 6.34** |
+| **V0 Baseline** | PyMuPDF + 定长分块 + 纯 Dense | 98.9% | 0.963 | 77.0% | **78.4%** | - | 0.90 / 1.46 |
+| **V1-a (No Rerank)** | + 参考文献精准挖除 + 父子分块 + BM25 + RRF | 98.9% | 0.956 | 86.1% | **93.1%** (+14.7%) | - | 0.91 / 1.80 |
+| **V1-b (+Reranker)** | + FP16 `bge-reranker-v2-m3` 重排 | 98.9% | 0.977 | 89.2% | **97.1%** (+4.0%) | - | 1.06 / 1.79 |
+| **V2 Adaptive Agent** | + LangGraph 拆解/轮询/补检 + 自适应快慢路 + AST 计算 | **100.0%** | **0.994** | **89.9%** | **99.0%** (+20.6%) | **38.2%** | **2.19 / 6.34** |
+
+Source Hit@5 和 MRR@5 只统计有 `expected_source` 标注的 88 题，按原始召回顺序检查前 5 个片段，同一论文的多个片段分别占位。首次匹配目标来源的排名为 r 时，该题分别计 1 和 1/r，前 5 个片段均未命中则两项都计 0。14 道无来源标注的拒答题仍参与全部 102 题的答案评测。
 
 ### 分题型准确率拆解（102 题）
 
@@ -42,8 +50,24 @@ flowchart LR
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | `single_hop`（单跳事实） | 38 | 78.9% | 92.1% | 100.0% | **100.0%** | +21.1% |
 | `table_extract`（表格/参数提取） | 22 | 86.4% | 100.0% | 100.0% | **100.0%** | +13.6% |
-| `multi_hop_calc`（跨论文/多跳计算） | 28 | 60.7% | 85.7% | 89.3% | **96.4%** | **+35.7%** |
+| `multi_hop_calc`（综合推理与计算） | 28 | 60.7% | 85.7% | 89.3% | **96.4%** | **+35.7%** |
 | `unanswerable`（高迷惑对抗拒答） | 14 | 100.0% | 100.0% | 100.0% | **100.0%** | 零幻觉 |
+
+### 独立跨论文评测（24 题）
+
+[跨论文题集](data/eval/arxiv_cross_paper_24.jsonl) 使用相同的 15 篇论文，单独运行和报告结果。16 题需要两篇论文，8 题需要三篇论文。跨论文计算、方法比较和综合应用各 8 题。部分题目需要从第一篇论文识别使用的方法，再查找该方法的原论文。
+
+`expected_sources` 数组中的论文均为必要来源，可填写完整文件名或 arXiv 编号。旧题的 `expected_source` 单字符串仍然有效。`evidence` 中的 `source`、`page` 和 `anchor` 记录每项证据的文件名、从 1 开始的 PDF 页码和定位短语。检索和回答只接收问题文本。
+
+| 指标 | 统计规则 |
+| --- | --- |
+| All-Source Hit@5 | 前 5 个片段包含全部必要论文的题目占比 |
+| Source Recall@5 | 每题命中的不同必要论文数除以该题必要论文总数，再对题目取平均 |
+| Source Hit@5 / MRR@5 | 命中任一必要论文即计 1，倒数排名取首次命中位置 |
+
+重复片段照常占用排名，同一论文只计一次覆盖。例如，某题需要 A、B、C 三篇论文，前五个片段来自 A、A、B、D、B，第六个才来自 C。该题的 All-Source Hit@5 为 0，Source Recall@5 为 2/3，逐题记录中的 `missing_sources` 为 C。前两项指标只统计多来源题。
+
+来源命中只能验证召回了哪些论文。开启 `--use-judge` 后，裁判还会检查回答是否涵盖各篇的必要事实及其推导或比较。逐条核查原文可运行 `pytest tests/test_cross_paper_eval.py -v`，未下载完整 PDF 语料时会跳过页码核验。
 
 ## 快速开始（Linux / WSL2 + Conda + RTX 5060 Ti 8GB）
 
@@ -82,6 +106,9 @@ python -m doc_agent.pipelines.v1_hybrid_rag ingest
 python scripts/build_clean_benchmark.py
 python scripts/run_eval.py --eval-file data/eval/arxiv_bench_clean_102.jsonl --modes v0 v1_no_rerank v1 v2 --use-judge
 
+# 单独运行跨论文评测，复用上述索引
+python scripts/run_eval.py --eval-file data/eval/arxiv_cross_paper_24.jsonl --modes v0 v1_no_rerank v1 v2 --use-judge
+
 # 2. 启动 V0 vs V2 同屏对比 Web 演示界面
 streamlit run app.py
 
@@ -98,7 +125,7 @@ pytest -v
 tech-doc-agent-rag/
 ├── app.py                           # Streamlit 交互演示界面（支持 V0 vs V2 同屏对比与 Agent 轨迹可视化）
 ├── pyproject.toml                   # 模块化依赖管理
-├── data/eval/                       # 102 题多维评测基准与 12 题对抗拒答集
+├── data/eval/                       # 102 题基准、24 题独立跨论文集与 12 题对抗拒答集
 ├── docs/badcase_log.md              # 真实实验误差分析与 7 轮迭代日志
 ├── scripts/
 │   ├── check_env.py                 # GPU (sm_120 FP16) + 依赖 + API 体检脚本
@@ -107,11 +134,12 @@ tech-doc-agent-rag/
 │   ├── build_clean_benchmark.py     # 评测集污染审计与合并脚本
 │   └── run_eval.py                  # V0/V1/V2 自动化消融与 LLM-as-a-Judge 评测框架
 ├── src/doc_agent/
+│   ├── eval_metrics.py              # 单来源检索指标与多来源覆盖率
 │   ├── ingestion/                   # PDF/Markdown 解析、References 剥离、定长与表格感知父子分块
 │   ├── retrieval/                   # FP16 BGE-M3、嵌入式 Qdrant、中英技术分词 BM25、RRF、FP16 Reranker
 │   ├── pipelines/                   # V0 Baseline 与 V1 Hybrid RAG 管线
 │   └── agent/                       # V2 自适应 LangGraph 状态机、AST 安全计算器、FastMCP Server
-└── tests/test_core.py               # 分块、RRF、去噪与 AST 防注入单元测试
+└── tests/                           # 核心模块、来源计分与跨论文题集核验
 ```
 
 ## Roadmap

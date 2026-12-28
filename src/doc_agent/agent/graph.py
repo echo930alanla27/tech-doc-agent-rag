@@ -3,18 +3,20 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from itertools import zip_longest
 from typing import TypedDict
 
 from langgraph.graph import END, StateGraph
 from rich.console import Console
 
-from doc_agent.agent.mcp_tools import safe_calculate
+from doc_agent.agent.mcp_tools import calculate_expressions
 from doc_agent.llm_client import LLMClient
 from doc_agent.pipelines.v0_baseline import RAGAnswer, SYSTEM_PROMPT
 from doc_agent.pipelines.v1_hybrid_rag import V1HybridRAGPipeline
 from doc_agent.retrieval.vector_store import RetrievedItem
 
 console = Console()
+_CONTEXT_LIMIT = 8
 
 
 class AgentState(TypedDict):
@@ -25,10 +27,10 @@ class AgentState(TypedDict):
     top_score: float
     used_fast_path: bool
     contexts: list[RetrievedItem]
+    kept: list[RetrievedItem]
     evidence_sufficient: bool
     missing_info: str
-    calc_expression: str
-    calc_result: str
+    calculations: list[dict[str, str]]
     retry_count: int
     max_retries: int
     answer: str
@@ -63,6 +65,50 @@ def _parse_json_loose(text: str) -> dict:
             raw = raw[:-3]
     raw = raw.strip()
     return json.loads(raw)
+
+
+def _select_evidence(
+    hits: list[list[RetrievedItem]], previous: list[RetrievedItem], kept: list[RetrievedItem]
+) -> list[RetrievedItem]:
+    """Protect query leaders and verified facts, then cover sources before filling spare slots."""
+    leaders = [group[0] for group in hits if group]
+    unique = {}
+    for item in leaders + kept:
+        unique.setdefault(item.parent_id or item.chunk_id, item)
+    protected = list(unique.values())[:_CONTEXT_LIMIT]
+    for row in zip_longest(*hits, previous):
+        for item in row:
+            if item is not None:
+                unique.setdefault(item.parent_id or item.chunk_id, item)
+
+    ranked = list(unique.values())
+    if len(hits) == 1 and not previous:
+        return ranked[:_CONTEXT_LIMIT]
+
+    # Keep the first representative of each source near the front, including on retries.
+    first = {}
+    repeats = []
+    for item in ranked:
+        source = item.source_name or item.doc_id
+        if source in first:
+            repeats.append(item)
+        else:
+            first[source] = item
+    # Duplicate-source leaders and confirmed facts occupy the front of repeats.
+    reserved = len(protected) - len({c.source_name or c.doc_id for c in protected})
+    return (list(first.values())[:_CONTEXT_LIMIT - reserved] + repeats)[:_CONTEXT_LIMIT]
+
+
+def _evidence_preview(item: RetrievedItem, limit: int = 700) -> str:
+    """Center the grader's window on the matched child, stripping duplicated Markdown headings."""
+    parent = item.parent_text
+    heading = item.metadata.get("heading", "")
+    child = item.text.removeprefix(heading + "\n") if heading else item.text
+    pos = parent.find(child)
+    if pos < 0:
+        return child[:limit]
+    start = max(0, min(pos - (limit - len(child)) // 2, len(parent) - limit))
+    return parent[start : start + limit]
 
 
 class V2AgentPipeline:
@@ -119,24 +165,8 @@ class V2AgentPipeline:
         per_query_hits = [self.retriever.retrieve(q, top_k=per_q_k) for q in queries]
         top_score = max((h[0].score for h in per_query_hits if h), default=0.0)
 
-        # Round-robin interleave so every sub-query gets guaranteed slots
-        interleaved: list[RetrievedItem] = []
-        max_len = max((len(h) for h in per_query_hits), default=0)
-        for rank in range(max_len):
-            for hits in per_query_hits:
-                if rank < len(hits):
-                    interleaved.append(hits[rank])
-
-        # Put newly retrieved targeted items ahead on retries while retaining unique previous evidence
-        merged: list[RetrievedItem] = []
-        seen: set[str] = set()
-        ordered = interleaved + state["contexts"] if state["retry_count"] > 0 else state["contexts"] + interleaved
-        for item in ordered:
-            key = item.parent_id or item.chunk_id
-            if key not in seen:
-                seen.add(key)
-                merged.append(item)
-        return {"contexts": merged[:10], "top_score": top_score}
+        contexts = _select_evidence(per_query_hits, state["contexts"], state["kept"])
+        return {"contexts": contexts, "top_score": top_score}
 
     def _route_after_retrieve(self, state: AgentState) -> str:
         """Fast Path: skip Grade LLM call when single-hop query has high reranker confidence."""
@@ -152,35 +182,45 @@ class V2AgentPipeline:
 
     def _node_grade(self, state: AgentState) -> dict:
         ctx_preview = "\n\n".join(
-            f"[{i + 1} | {c.source_name}]\n{c.parent_text[:700]}"
-            for i, c in enumerate(state["contexts"][:8])
+            f"[{i + 1} | {c.source_name}]\n{_evidence_preview(c)}"
+            for i, c in enumerate(state["contexts"])
         )
         prompt = (
             "你是严谨的学术检索证据评估器。对照【用户问题】的所有子问题，检查下方【检索证据】是否已经找齐所需事实与原始定义：\n"
             "1. 如果缺失某个关键数值、公式或某篇论文的原理解释，将 sufficient 设为 false，并在 missing_info 中精确写出缺失的事实名称（如“Transformer Base 模型的 d_model 数值”或“DPO 论文中闭式重参数化移除 Reward Model 的原理”）。\n"
             "2. 如果问题明显超出知识库范围（如不存在的模型/未测试显卡），将 sufficient 设为 true（可直接拒答，无需反复重试）。\n"
-            "3. 如果证据已足够且涉及数值计算，给出纯数字算式 calc_expression（如 '(512*512 - 2*512*8) / (512*512) * 100'），否则留空。\n"
-            '严格返回 JSON：{"sufficient": true/false, "missing_info": "", "calc_expression": ""}\n\n'
+            "3. 在 keep_indices 中列出直接支撑已知事实的片段编号（从 1 开始），补检时保留。"
+            "仅缺少可由已知事实推导的结论时，证据已足够。\n"
+            "4. 涉及计算时，把题设和证据中已知的数值代入，每个待求量写一条独立算式。"
+            "只用数字、括号、+ - * / ** % 和 sqrt、log、log10、abs、round，不写变量、单位或等号。"
+            "比较数值时分别计算两侧。无需计算或缺少操作数则返回空数组。\n"
+            '严格返回 JSON：{"sufficient": true/false, "missing_info": "", "keep_indices": [1, 3], '
+            '"calc_expressions": ["(2+4)/2", "(8+2)/2"]}\n\n'
             f"【用户问题】\n{state['original_question']}\n\n【检索证据】\n{ctx_preview}"
         )
-        resp = self.llm.chat([{"role": "user", "content": prompt}], temperature=0.0, max_tokens=260)
-        sufficient = True
-        missing_info = ""
-        calc_expr = ""
+        resp = self.llm.chat([{"role": "user", "content": prompt}], temperature=0.0, max_tokens=512)
         try:
             parsed = _parse_json_loose(resp.content)
-            sufficient = bool(parsed.get("sufficient", True))
-            missing_info = str(parsed.get("missing_info", "")).strip()
-            calc_expr = str(parsed.get("calc_expression", "")).strip()
-        except Exception:
-            sufficient = True
-
-        calc_result = safe_calculate(calc_expr) if calc_expr else ""
+        except ValueError:
+            parsed = {}
+        if not isinstance(parsed, dict):
+            parsed = {}
+        indices = parsed.get("keep_indices", [])
+        if not isinstance(indices, list):
+            indices = []
+        kept = [
+            state["contexts"][i - 1]
+            for i in indices
+            if type(i) is int and 1 <= i <= len(state["contexts"])
+        ]
+        expressions = parsed.get("calc_expressions", parsed.get("calc_expression", []))
+        if isinstance(expressions, str):
+            expressions = [expressions]
         return {
-            "evidence_sufficient": sufficient,
-            "missing_info": missing_info,
-            "calc_expression": calc_expr,
-            "calc_result": calc_result,
+            "evidence_sufficient": parsed.get("sufficient") is True,
+            "missing_info": str(parsed.get("missing_info") or "").strip(),
+            "kept": kept or state["kept"],
+            "calculations": calculate_expressions(expressions) if isinstance(expressions, list) else [],
         }
 
     def _node_rewrite(self, state: AgentState) -> dict:
@@ -209,11 +249,14 @@ class V2AgentPipeline:
     def _node_answer(self, state: AgentState) -> dict:
         context_block = "\n\n---\n\n".join(
             f"[父文档块 {i + 1} | 来源: {c.source_name}]\n{c.parent_text}"
-            for i, c in enumerate(state["contexts"][:8])
+            for i, c in enumerate(state["contexts"])
         )
         tool_note = ""
-        if state["calc_expression"] and state["calc_result"]:
-            tool_note = f"\n\n【安全计算工具校验结果】\n算式: {state['calc_expression']} = {state['calc_result']}"
+        results = [
+            f"{c['expression']} = {c['result']}" for c in state["calculations"] if "result" in c
+        ]
+        if results:
+            tool_note = "\n\n【安全计算工具校验结果】\n" + "\n".join(results)
 
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -271,16 +314,17 @@ class V2AgentPipeline:
             "top_score": 0.0,
             "used_fast_path": False,
             "contexts": [],
+            "kept": [],
             "evidence_sufficient": False,
             "missing_info": "",
-            "calc_expression": "",
-            "calc_result": "",
+            "calculations": [],
             "retry_count": 0,
             "max_retries": self.max_retries,
             "answer": "",
         }
         final_state = self.graph.invoke(init_state)
         total_s = time.perf_counter() - t0
+        valid = [c for c in final_state["calculations"] if "result" in c]
         return RAGAnswer(
             answer=final_state["answer"],
             contexts=final_state["contexts"],
@@ -294,8 +338,9 @@ class V2AgentPipeline:
                 "top_score": round(final_state["top_score"], 4),
                 "retry_count": final_state["retry_count"],
                 "missing_info": final_state["missing_info"],
-                "calc_expression": final_state["calc_expression"],
-                "calc_result": final_state["calc_result"],
+                "calculations": final_state["calculations"],
+                "calc_expression": ", ".join(c["expression"] for c in valid),
+                "calc_result": ", ".join(c["result"] for c in valid),
             },
         )
 

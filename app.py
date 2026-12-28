@@ -84,10 +84,11 @@ def render_result(title: str, res) -> None:
     if res.trace:
         with st.expander("Agent 推理轨迹（Plan / Grade / Calculator）", expanded=True):
             st.write("**拆解子查询 (sub_queries)**：", res.trace.get("sub_queries"))
-            if res.trace.get("calc_expression"):
-                st.success(
-                    f"AST 安全计算工具：`{res.trace['calc_expression']}` = **{res.trace.get('calc_result')}**"
-                )
+            for calc in res.trace.get("calculations", []):
+                if "result" in calc:
+                    st.success(f"AST 安全计算工具：`{calc['expression']}` = **{calc['result']}**")
+                else:
+                    st.warning(f"算式未采用：`{calc['expression']}`（{calc['error']}）")
             if res.trace.get("missing_info"):
                 st.info(f"Grade 定位缺失信息：{res.trace['missing_info']}")
 

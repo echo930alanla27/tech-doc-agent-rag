@@ -57,7 +57,7 @@ _PAGE_OR_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 
-
+"""判断参考文献标题后面的内容是否真的像参考文献列表"""
 def _looks_like_bibliography(after_ref: str) -> bool:
     sample = after_ref[:1800]
     if _BIB_NOISE_RE.search(sample):
